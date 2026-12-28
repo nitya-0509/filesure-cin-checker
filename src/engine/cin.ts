@@ -1,11 +1,19 @@
-import { lookupClassificationCode, lookupListingStatus, lookupStateCode } from '../data'
-import { normalizeIdentifier } from '../utils'
-import type {
-  CinMetadata,
-  CinValidationOptions,
-  CinValidationResult,
-  IdentifierSegment,
-  ValidationIssue,
+import {
+  lookupClassificationCode,
+  lookupListingStatus,
+  lookupStateCode,
+  type LookupEntry,
+  type LookupStatus,
+} from '../data'
+import { hasNonAscii, normalizeIdentifier } from '../utils'
+import {
+  DEFAULT_MAX_INPUT_LENGTH,
+  type CinMetadata,
+  type CinValidationOptions,
+  type CinValidationResult,
+  type IdentifierSegment,
+  type RecognitionStatus,
+  type ValidationIssue,
 } from './types'
 
 export const CIN_LENGTH = 21
@@ -24,48 +32,360 @@ const YEAR_PATTERN = /^\d{4}$/
 const COMPANY_TYPE_FORMAT_PATTERN = /^[A-Z]{3}$/
 const REGISTRATION_NUMBER_PATTERN = /^\d{6}$/
 
+const RECOGNITION_SEVERITY_ORDER: Readonly<Record<RecognitionStatus, number>> = {
+  not_applicable: 0,
+  recognized: 1,
+  historical: 2,
+  provisional: 3,
+  unconfirmed: 4,
+  unknown: 5,
+}
+
+function mapLookupStatusToRecognition(
+  status: LookupStatus | 'unknown',
+): RecognitionStatus {
+  if (status === 'verified') {
+    return 'recognized'
+  }
+  return status
+}
+
+function worstRecognitionStatus(
+  statuses: readonly RecognitionStatus[],
+): RecognitionStatus {
+  let worst: RecognitionStatus = 'recognized'
+  for (const status of statuses) {
+    if (RECOGNITION_SEVERITY_ORDER[status] > RECOGNITION_SEVERITY_ORDER[worst]) {
+      worst = status
+    }
+  }
+  return worst
+}
+
+function resolveReferenceYear(
+  options: CinValidationOptions | undefined,
+  errors: ValidationIssue[],
+): number | null {
+  if (options?.referenceYear === undefined) {
+    return new Date().getFullYear()
+  }
+
+  const candidate = options.referenceYear
+  if (!Number.isInteger(candidate) || candidate < 1 || candidate > 9999) {
+    errors.push({
+      code: 'INVALID_REFERENCE_YEAR',
+      message: `Invalid reference year "${String(candidate)}". Expected an integer between 1 and 9999.`,
+      severity: 'error',
+      segment: 'incorporationYear',
+    })
+    return null
+  }
+
+  return candidate
+}
+
+function validateListingStatusSegment(
+  raw: string,
+  errors: ValidationIssue[],
+): { entry: LookupEntry | null; recognition: RecognitionStatus } {
+  const entry = lookupListingStatus(raw)
+  if (!entry) {
+    errors.push({
+      code: 'INVALID_LISTING_STATUS',
+      message: `Invalid listing status prefix "${raw}". Expected "L" (Listed) or "U" (Unlisted).`,
+      severity: 'error',
+      segment: 'listingStatus',
+    })
+    return { entry: null, recognition: 'unknown' }
+  }
+  return { entry, recognition: 'recognized' }
+}
+
+function validateNicSegment(
+  raw: string,
+  errors: ValidationIssue[],
+  warnings: ValidationIssue[],
+): void {
+  if (!NIC_PATTERN.test(raw)) {
+    errors.push({
+      code: 'INVALID_NIC_CODE',
+      message: `Invalid NIC industry code "${raw}". Expected 5 numeric digits.`,
+      severity: 'error',
+      segment: 'nicCode',
+    })
+    return
+  }
+
+  if (raw === '00000') {
+    warnings.push({
+      code: 'ZERO_NIC_CODE',
+      message:
+        'NIC code "00000" is structurally numeric but warrants verification against official NIC classifications.',
+      severity: 'warning',
+      segment: 'nicCode',
+    })
+  }
+}
+
+function validateLookupCodeSegment(
+  raw: string,
+  segment: 'stateCode' | 'companyType',
+  formatPattern: RegExp,
+  label: string,
+  entry: LookupEntry | null,
+  errors: ValidationIssue[],
+  warnings: ValidationIssue[],
+): LookupStatus | 'unknown' {
+  const isState = segment === 'stateCode'
+
+  if (!formatPattern.test(raw)) {
+    errors.push({
+      code: isState ? 'INVALID_JURISDICTION_FORMAT' : 'INVALID_CLASSIFICATION_FORMAT',
+      message: `Invalid ${label} format "${raw}". Expected ${isState ? '2' : '3'} ASCII letters.`,
+      severity: 'error',
+      segment,
+    })
+    return 'unknown'
+  }
+
+  if (!entry) {
+    warnings.push({
+      code: isState ? 'UNKNOWN_JURISDICTION_CODE' : 'UNKNOWN_CLASSIFICATION_CODE',
+      message: `Unknown ${label} "${raw}". Format is valid, but the code is not present in local lookup tables.`,
+      severity: 'warning',
+      segment,
+    })
+    return 'unknown'
+  }
+
+  const successorHint = entry.successorCode
+    ? ` Standard/current code is typically "${entry.successorCode}".`
+    : ''
+  const notesSuffix = entry.notes ? ` ${entry.notes}` : ''
+
+  if (entry.status === 'historical') {
+    warnings.push({
+      code: isState ? 'HISTORICAL_JURISDICTION_CODE' : 'HISTORICAL_CLASSIFICATION_CODE',
+      message: `${label[0].toUpperCase()}${label.slice(1)} "${raw}" (${entry.label}) is historical or sub-jurisdictional.${successorHint}${notesSuffix}`,
+      severity: 'warning',
+      segment,
+    })
+  } else if (entry.status === 'provisional') {
+    warnings.push({
+      code: isState ? 'PROVISIONAL_JURISDICTION_CODE' : 'PROVISIONAL_CLASSIFICATION_CODE',
+      message: `${label[0].toUpperCase()}${label.slice(1)} "${raw}" (${entry.label}) is provisionally recognized from third-party evidence only.${successorHint}${notesSuffix}`,
+      severity: 'warning',
+      segment,
+    })
+  } else if (entry.status === 'unconfirmed') {
+    warnings.push({
+      code: isState ? 'UNCONFIRMED_JURISDICTION_CODE' : 'UNCONFIRMED_CLASSIFICATION_CODE',
+      message: `${label[0].toUpperCase()}${label.slice(1)} "${raw}" (${entry.label}) is unconfirmed and not recognized as an official CIN code.${successorHint}${notesSuffix}`,
+      severity: 'warning',
+      segment,
+    })
+  }
+
+  return entry.status
+}
+
+function validateIncorporationYearSegment(
+  raw: string,
+  referenceYear: number | null,
+  errors: ValidationIssue[],
+  warnings: ValidationIssue[],
+): number | null {
+  if (!YEAR_PATTERN.test(raw)) {
+    errors.push({
+      code: 'INVALID_INCORPORATION_YEAR',
+      message: `Invalid incorporation year "${raw}". Expected 4 numeric digits.`,
+      severity: 'error',
+      segment: 'incorporationYear',
+    })
+    return null
+  }
+
+  const parsedYear = Number.parseInt(raw, 10)
+  if (parsedYear === 0) {
+    errors.push({
+      code: 'INVALID_INCORPORATION_YEAR',
+      message: 'Incorporation year "0000" is not a valid calendar year.',
+      severity: 'error',
+      segment: 'incorporationYear',
+    })
+    return parsedYear
+  }
+
+  if (referenceYear !== null && parsedYear > referenceYear) {
+    errors.push({
+      code: 'FUTURE_INCORPORATION_YEAR',
+      message: `Incorporation year "${raw}" is in the future (reference year: ${referenceYear}).`,
+      severity: 'error',
+      segment: 'incorporationYear',
+    })
+  } else if (parsedYear < EARLY_YEAR_WARNING_THRESHOLD) {
+    // Do NOT reject pre-1850 years: 1850 is not enforced as an official MCA minimum.
+    warnings.push({
+      code: 'EARLY_INCORPORATION_YEAR',
+      message: `Incorporation year "${raw}" is unusually early; verify manually against official MCA records.`,
+      severity: 'warning',
+      segment: 'incorporationYear',
+    })
+  }
+
+  return parsedYear
+}
+
+function validateRegistrationNumberSegment(
+  raw: string,
+  errors: ValidationIssue[],
+): void {
+  if (!REGISTRATION_NUMBER_PATTERN.test(raw)) {
+    errors.push({
+      code: 'INVALID_REGISTRATION_NUMBER',
+      message: `Invalid ROC registration number "${raw}". Expected 6 numeric digits.`,
+      severity: 'error',
+      segment: 'registrationNumber',
+    })
+    return
+  }
+
+  if (raw === '000000') {
+    errors.push({
+      code: 'INVALID_REGISTRATION_NUMBER',
+      message: 'ROC registration number "000000" is invalid.',
+      severity: 'error',
+      segment: 'registrationNumber',
+    })
+  }
+}
+
+function buildCinSegments(
+  metadata: CinMetadata,
+): readonly IdentifierSegment[] {
+  return [
+    {
+      key: 'listingStatus',
+      label: 'Listing Status',
+      raw: metadata.listingStatus,
+      start: 0,
+      end: 1,
+      description: metadata.listingStatusLabel ?? undefined,
+    },
+    {
+      key: 'nicCode',
+      label: 'NIC Industry Code',
+      raw: metadata.nicCode,
+      start: 1,
+      end: 6,
+    },
+    {
+      key: 'stateCode',
+      label: 'State / Jurisdiction Code',
+      raw: metadata.stateCode,
+      start: 6,
+      end: 8,
+      description: metadata.stateLabel ?? undefined,
+    },
+    {
+      key: 'incorporationYear',
+      label: 'Incorporation Year',
+      raw: metadata.incorporationYear,
+      start: 8,
+      end: 12,
+    },
+    {
+      key: 'companyType',
+      label: 'Company Classification',
+      raw: metadata.companyType,
+      start: 12,
+      end: 15,
+      description: metadata.companyTypeLabel ?? undefined,
+    },
+    {
+      key: 'registrationNumber',
+      label: 'ROC Registration Number',
+      raw: metadata.registrationNumber,
+      start: 15,
+      end: 21,
+    },
+  ]
+}
+
 /**
- * Performs structural and lookup-based validation of an Indian Corporate
+ * Performs structural validation and lookup recognition for an Indian Corporate
  * Identification Number (CIN).
  *
- * NOTE: A structurally valid result does NOT confirm live MCA registration.
- * `verificationStatus` is always `'not_performed'`.
+ * Separates three distinct concepts:
+ * 1. `isStructurallyValid`: conforms to the 21-character CIN format.
+ * 2. `recognitionStatus`: whether embedded codes are verified, historical,
+ *    provisional, unconfirmed, or unknown.
+ * 3. `verificationStatus`: always `'not_performed'` (no live MCA check).
  */
 export function validateCin(
   input: string,
   options?: CinValidationOptions,
 ): CinValidationResult {
-  const normalized = normalizeIdentifier(input)
+  const maxInputLength = options?.maxInputLength ?? DEFAULT_MAX_INPUT_LENGTH
   const errors: ValidationIssue[] = []
   const warnings: ValidationIssue[] = []
-  const referenceYear = options?.referenceYear ?? new Date().getFullYear()
 
   const finalize = (
+    normalized: string,
+    isStructurallyValid: boolean,
+    recognitionStatus: RecognitionStatus,
     metadata: CinMetadata | null,
     segments: readonly IdentifierSegment[],
-  ): CinValidationResult => ({
-    input,
-    normalized,
-    kind: 'CIN',
-    isValid: errors.length === 0,
-    verificationStatus: 'not_performed',
-    errors,
-    warnings,
-    issues: [...errors, ...warnings],
-    segments,
-    metadata,
-  })
+  ): CinValidationResult => {
+    const isRecognizedEnough =
+      recognitionStatus === 'recognized' ||
+      recognitionStatus === 'historical' ||
+      recognitionStatus === 'provisional'
 
+    return {
+      input,
+      normalized,
+      kind: 'CIN',
+      isStructurallyValid,
+      recognitionStatus,
+      isValid: isStructurallyValid && errors.length === 0 && isRecognizedEnough,
+      verificationStatus: 'not_performed',
+      errors,
+      warnings,
+      issues: [...errors, ...warnings],
+      segments,
+      metadata,
+    }
+  }
+
+  if (input.length > maxInputLength) {
+    errors.push({
+      code: 'INPUT_TOO_LONG',
+      message: `Input exceeds the maximum allowed length of ${maxInputLength} characters (received ${input.length}).`,
+      severity: 'error',
+    })
+    return finalize('', false, 'unknown', null, [])
+  }
+
+  const normalized = normalizeIdentifier(input)
   if (normalized.length === 0) {
     errors.push({
       code: 'EMPTY_INPUT',
       message: 'CIN input is empty.',
       severity: 'error',
     })
-    return finalize(null, [])
+    return finalize(normalized, false, 'unknown', null, [])
   }
 
-  if (WHITESPACE_PATTERN.test(normalized)) {
+  const referenceYear = resolveReferenceYear(options, errors)
+
+  if (hasNonAscii(normalized)) {
+    errors.push({
+      code: 'NON_ASCII_CHARACTERS',
+      message: 'CIN must contain only ASCII letters (A-Z) and digits (0-9); non-ASCII characters are not allowed.',
+      severity: 'error',
+    })
+  } else if (WHITESPACE_PATTERN.test(normalized)) {
     errors.push({
       code: 'INTERNAL_WHITESPACE',
       message: 'CIN must not contain internal whitespace.',
@@ -85,11 +405,9 @@ export function validateCin(
       message: `CIN must be exactly ${CIN_LENGTH} characters long (received ${normalized.length}).`,
       severity: 'error',
     })
-    return finalize(null, [])
+    return finalize(normalized, false, 'unknown', null, [])
   }
 
-  // If whitespace or invalid characters were present inside a 21-char string,
-  // still inspect individual segments so callers receive actionable feedback.
   const listingStatus = normalized.slice(0, 1)
   const nicCode = normalized.slice(1, 6)
   const stateCode = normalized.slice(6, 8)
@@ -97,222 +415,67 @@ export function validateCin(
   const companyType = normalized.slice(12, 15)
   const registrationNumber = normalized.slice(15, 21)
 
-  // 1. Listing status (position 1)
-  const listingEntry = lookupListingStatus(listingStatus)
-  if (!listingEntry) {
-    errors.push({
-      code: 'INVALID_LISTING_STATUS',
-      message: `Invalid listing status prefix "${listingStatus}". Expected "L" (Listed) or "U" (Unlisted).`,
-      severity: 'error',
-      segment: 'listingStatus',
-    })
-  }
+  const listingResult = validateListingStatusSegment(listingStatus, errors)
+  validateNicSegment(nicCode, errors, warnings)
 
-  // 2. Five-digit NIC code (positions 2–6)
-  if (!NIC_PATTERN.test(nicCode)) {
-    errors.push({
-      code: 'INVALID_NIC_CODE',
-      message: `Invalid NIC industry code "${nicCode}". Expected 5 numeric digits.`,
-      severity: 'error',
-      segment: 'nicCode',
-    })
-  } else if (nicCode === '00000') {
-    warnings.push({
-      code: 'ZERO_NIC_CODE',
-      message:
-        'NIC code "00000" is structurally numeric but warrants verification against official NIC classifications.',
-      severity: 'warning',
-      segment: 'nicCode',
-    })
-  }
-
-  // 3. Two-character state / jurisdiction code (positions 7–8)
   const stateEntry = lookupStateCode(stateCode)
-  if (!STATE_FORMAT_PATTERN.test(stateCode)) {
-    errors.push({
-      code: 'INVALID_JURISDICTION_FORMAT',
-      message: `Invalid jurisdiction code format "${stateCode}". Expected 2 ASCII letters.`,
-      severity: 'error',
-      segment: 'stateCode',
-    })
-  } else if (!stateEntry) {
-    errors.push({
-      code: 'UNKNOWN_JURISDICTION_CODE',
-      message: `Unknown jurisdiction code "${stateCode}". It is not present in verified or historical MCA CIN state mappings.`,
-      severity: 'error',
-      segment: 'stateCode',
-    })
-  } else if (stateEntry.status === 'historical') {
-    const successorHint = stateEntry.successorCode
-      ? ` Successor/current code is typically "${stateEntry.successorCode}".`
-      : ''
-    warnings.push({
-      code: 'HISTORICAL_JURISDICTION_CODE',
-      message: `Jurisdiction code "${stateCode}" (${stateEntry.label}) is historical or sub-jurisdictional.${successorHint}${stateEntry.notes ? ` ${stateEntry.notes}` : ''}`,
-      severity: 'warning',
-      segment: 'stateCode',
-    })
-  } else if (stateEntry.status === 'unconfirmed') {
-    errors.push({
-      code: 'UNCONFIRMED_JURISDICTION_CODE',
-      message: `Jurisdiction code "${stateCode}" is unconfirmed and not treated as a verified CIN state code.${stateEntry.notes ? ` ${stateEntry.notes}` : ''}`,
-      severity: 'error',
-      segment: 'stateCode',
-    })
-  }
+  const stateStatus = validateLookupCodeSegment(
+    stateCode,
+    'stateCode',
+    STATE_FORMAT_PATTERN,
+    'jurisdiction code',
+    stateEntry,
+    errors,
+    warnings,
+  )
 
-  // 4. Four-digit incorporation year (positions 9–12)
-  let incorporationYearNumber: number | null = null
-  if (!YEAR_PATTERN.test(incorporationYear)) {
-    errors.push({
-      code: 'INVALID_INCORPORATION_YEAR',
-      message: `Invalid incorporation year "${incorporationYear}". Expected 4 numeric digits.`,
-      severity: 'error',
-      segment: 'incorporationYear',
-    })
-  } else {
-    const parsedYear = Number.parseInt(incorporationYear, 10)
-    incorporationYearNumber = parsedYear
+  const incorporationYearNumber = validateIncorporationYearSegment(
+    incorporationYear,
+    referenceYear,
+    errors,
+    warnings,
+  )
 
-    if (parsedYear === 0) {
-      errors.push({
-        code: 'INVALID_INCORPORATION_YEAR',
-        message: 'Incorporation year "0000" is not a valid calendar year.',
-        severity: 'error',
-        segment: 'incorporationYear',
-      })
-    } else if (parsedYear > referenceYear) {
-      errors.push({
-        code: 'FUTURE_INCORPORATION_YEAR',
-        message: `Incorporation year "${incorporationYear}" is in the future (reference year: ${referenceYear}).`,
-        severity: 'error',
-        segment: 'incorporationYear',
-      })
-    } else if (parsedYear < EARLY_YEAR_WARNING_THRESHOLD) {
-      // Do NOT reject pre-1850 years as invalid: 1850 is not enforced as an official MCA minimum.
-      warnings.push({
-        code: 'EARLY_INCORPORATION_YEAR',
-        message: `Incorporation year "${incorporationYear}" is unusually early; verify manually against official MCA records.`,
-        severity: 'warning',
-        segment: 'incorporationYear',
-      })
-    }
-  }
-
-  // 5. Three-character company classification code (positions 13–15)
   const classificationEntry = lookupClassificationCode(companyType)
-  if (!COMPANY_TYPE_FORMAT_PATTERN.test(companyType)) {
-    errors.push({
-      code: 'INVALID_CLASSIFICATION_FORMAT',
-      message: `Invalid company classification format "${companyType}". Expected 3 ASCII letters.`,
-      severity: 'error',
-      segment: 'companyType',
-    })
-  } else if (!classificationEntry) {
-    errors.push({
-      code: 'UNKNOWN_CLASSIFICATION_CODE',
-      message: `Unknown company classification code "${companyType}". It is not present in verified or historical MCA mappings.`,
-      severity: 'error',
-      segment: 'companyType',
-    })
-  } else if (classificationEntry.status === 'historical') {
-    const successorHint = classificationEntry.successorCode
-      ? ` Successor/current code is typically "${classificationEntry.successorCode}".`
-      : ''
-    warnings.push({
-      code: 'HISTORICAL_CLASSIFICATION_CODE',
-      message: `Company classification code "${companyType}" (${classificationEntry.label}) is historical.${successorHint}${classificationEntry.notes ? ` ${classificationEntry.notes}` : ''}`,
-      severity: 'warning',
-      segment: 'companyType',
-    })
-  } else if (classificationEntry.status === 'unconfirmed') {
-    errors.push({
-      code: 'UNCONFIRMED_CLASSIFICATION_CODE',
-      message: `Company classification code "${companyType}" is unconfirmed and not treated as a verified CIN classification.${classificationEntry.notes ? ` ${classificationEntry.notes}` : ''}`,
-      severity: 'error',
-      segment: 'companyType',
-    })
-  }
+  const companyTypeStatus = validateLookupCodeSegment(
+    companyType,
+    'companyType',
+    COMPANY_TYPE_FORMAT_PATTERN,
+    'company classification code',
+    classificationEntry,
+    errors,
+    warnings,
+  )
 
-  // 6. Six-digit ROC registration number (positions 16–21)
-  if (!REGISTRATION_NUMBER_PATTERN.test(registrationNumber)) {
-    errors.push({
-      code: 'INVALID_REGISTRATION_NUMBER',
-      message: `Invalid ROC registration number "${registrationNumber}". Expected 6 numeric digits.`,
-      severity: 'error',
-      segment: 'registrationNumber',
-    })
-  } else if (registrationNumber === '000000') {
-    errors.push({
-      code: 'INVALID_REGISTRATION_NUMBER',
-      message: 'ROC registration number "000000" is invalid.',
-      severity: 'error',
-      segment: 'registrationNumber',
-    })
-  }
+  validateRegistrationNumberSegment(registrationNumber, errors)
+
+  const isStructurallyValid = errors.length === 0
+  const recognitionStatus = worstRecognitionStatus([
+    listingResult.recognition,
+    mapLookupStatusToRecognition(stateStatus),
+    mapLookupStatusToRecognition(companyTypeStatus),
+  ])
 
   const metadata: CinMetadata = {
     listingStatus,
-    listingStatusLabel: listingEntry?.label ?? null,
+    listingStatusLabel: listingResult.entry?.label ?? null,
     nicCode,
     stateCode,
     stateLabel: stateEntry?.label ?? null,
-    stateStatus: stateEntry?.status ?? 'unknown',
+    stateStatus,
     incorporationYear,
     incorporationYearNumber,
     companyType,
     companyTypeLabel: classificationEntry?.label ?? null,
-    companyTypeStatus: classificationEntry?.status ?? 'unknown',
+    companyTypeStatus,
     registrationNumber,
   }
 
-  const segments: readonly IdentifierSegment[] = [
-    {
-      key: 'listingStatus',
-      label: 'Listing Status',
-      raw: listingStatus,
-      start: 0,
-      end: 1,
-      description: listingEntry?.label,
-    },
-    {
-      key: 'nicCode',
-      label: 'NIC Industry Code',
-      raw: nicCode,
-      start: 1,
-      end: 6,
-    },
-    {
-      key: 'stateCode',
-      label: 'State / Jurisdiction Code',
-      raw: stateCode,
-      start: 6,
-      end: 8,
-      description: stateEntry?.label,
-    },
-    {
-      key: 'incorporationYear',
-      label: 'Incorporation Year',
-      raw: incorporationYear,
-      start: 8,
-      end: 12,
-    },
-    {
-      key: 'companyType',
-      label: 'Company Classification',
-      raw: companyType,
-      start: 12,
-      end: 15,
-      description: classificationEntry?.label,
-    },
-    {
-      key: 'registrationNumber',
-      label: 'ROC Registration Number',
-      raw: registrationNumber,
-      start: 15,
-      end: 21,
-    },
-  ]
-
-  return finalize(metadata, segments)
+  return finalize(
+    normalized,
+    isStructurallyValid,
+    recognitionStatus,
+    metadata,
+    buildCinSegments(metadata),
+  )
 }
