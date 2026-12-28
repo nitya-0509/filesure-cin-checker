@@ -1,0 +1,1 @@
+export { normalizeIdentifier } from './normalize'
