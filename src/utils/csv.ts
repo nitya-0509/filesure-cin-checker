@@ -1,6 +1,6 @@
 import type { BatchEntry } from '../engine'
 
-const FORMULA_PREFIX_PATTERN = /^[=+\-@\t\r]/
+const FORMULA_PREFIX_PATTERN = /^[=+\-@\t\r]|^ +[=+\-@]/
 
 /**
  * Escapes a value per RFC 4180 and neutralizes spreadsheet formula-injection

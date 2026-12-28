@@ -34,7 +34,8 @@ export function BatchInputPanel({
             Identifiers to validate
           </label>
           <p id="batch-input-hint" className="input-hint">
-            Enter one CIN or LLPIN per line. Blank lines are ignored in identifier counts.
+            Enter one CIN or LLPIN per line. Blank lines are excluded from counts. Sample
+            data uses synthetic identifiers, not real MCA records.
           </p>
         </div>
         <span className="input-meta" aria-live="polite">
@@ -73,7 +74,12 @@ export function BatchInputPanel({
             <CheckCheck size={16} aria-hidden="true" />
             <span>Validate</span>
           </button>
-          <button type="button" className="btn btn-secondary" onClick={onLoadSample}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onLoadSample}
+            title="Load synthetic sample identifiers (not real company records)"
+          >
             <FileText size={16} aria-hidden="true" />
             <span>Load Sample</span>
           </button>

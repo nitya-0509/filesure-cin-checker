@@ -16,9 +16,9 @@ export function StructuralValidityBadge({
   readonly isStructurallyValid: boolean
 }) {
   return isStructurallyValid ? (
-    <span className="badge badge-success">Valid</span>
+    <span className="badge badge-success">Structurally valid</span>
   ) : (
-    <span className="badge badge-error">Invalid</span>
+    <span className="badge badge-error">Structurally invalid</span>
   )
 }
 

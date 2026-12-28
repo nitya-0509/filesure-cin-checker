@@ -31,6 +31,7 @@ function entryMatchesSearch(entry: BatchEntry, query: string): boolean {
     entry.result.normalized,
     entry.result.kind ?? 'unrecognized',
     entry.result.recognitionStatus,
+    entry.isDuplicate ? 'duplicate' : '',
     ...entry.result.issues.map((issue) => `${issue.code} ${issue.message}`),
   ]
 
